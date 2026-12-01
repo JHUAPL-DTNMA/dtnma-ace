@@ -70,17 +70,15 @@ def _choice_keywords(groups: List[Tuple]) -> List:
 def _rewrite_type_interleave(type_rules: List, amm_refines: List) -> None:
     """Replace the 'type' sub-statement $choice with an $interleave.
 
-    The base YANG grammar gives 'type' a $choice of refinement keywords.
-    A $choice is consumed by the first branch that matches a
-    sub-statement, which would forbid the AMM + native refinement
-    combinations that the amm:type interleave allowed.  Interleaving the
-    AMM refinement keywords with the native ones preserves those
-    combinations.
+    The base YANG grammar gives 'type' a $choice of refinement
+    keywords.  A $choice allows at most one keyword group, so it
+    forbids mixing AMM and native refinement keywords.  Interleaving
+    the two lists allows the mix.
 
     :param type_rules: The 'type' statement rule list, rewritten in place.
-    :param amm_refines: The AMM refinement sub-statements, kept first so
-        the canonical order has them before the native ones, as used in
-        converted modules (e.g. display-hint before length).
+    :param amm_refines: The AMM refinement sub-statements.  They come
+        before the native keywords in the canonical order
+        (e.g. display-hint before length).
     """
     for i, rule in enumerate(type_rules):
         if isinstance(rule, tuple) and rule[0] == "$choice":
@@ -90,12 +88,12 @@ def _rewrite_type_interleave(type_rules: List, amm_refines: List) -> None:
 def _amm_type_validator(orig_check) -> callable:
     """Build a 'type' validator that relaxes BAD_RESTRICTION for AMM ident types.
 
-    A native 'base' under 'type' is an IDENT refinement in the AMM
-    mapping.  The base YANG grammar only allows the 'base' restriction
-    on 'type identityref' and rejects it elsewhere with
-    BAD_RESTRICTION, so drop that error when the type resolves to the
-    AMM ident ARITYPE (directly or through a chain of TYPEDEF named
-    types).
+    A native 'base' under 'type' is an IDENT refinement.  The base
+    YANG grammar only allows the 'base' restriction on
+    'type identityref' and rejects it elsewhere with
+    BAD_RESTRICTION, so this wrapper removes those errors when the
+    type resolves to the AMM ident ARITYPE, directly or through a
+    chain of named types.
 
     :param orig_check: The original 'type' validator to wrap.
     :return: The AMM-aware 'type' validator.
@@ -122,30 +120,28 @@ def pyang_plugin_init():
 
     # Register that we handle extensions from the associated YANG module
     grammar.register_extension_module(MODULE_NAME)
-    # ADM modules define value types as plain YANG typedefs (see the
-    # native-typing design in draft-ietf-dtn-adm-yang). Allow an
-    # amm:enum sub-statement inside a plain typedef body, mirroring the
-    # placement allowed under amm:typedef objects, and allow the
-    # semantic type statements (other than the native type, which the
-    # YANG grammar already provides) under the plain typedef.
-    # The native type is made optional: a TYPEDEF object may name its
-    # semantic type with an AMM statement (e.g. amm:ulist) instead.
+    # ADM modules may define value types as plain YANG typedefs.
+    # Allow an amm:enum sub-statement inside a plain typedef body,
+    # as under amm:typedef objects, and allow the semantic type
+    # statements (other than the native type, which the YANG grammar
+    # already provides) under the plain typedef.  The native type is
+    # optional: a TYPEDEF object may name its semantic type with an
+    # AMM statement (e.g. amm:ulist) instead.
     _arg, _tdef_rules = grammar.stmt_map["typedef"]
     _tdef_rules[:] = grammar.spec_del_kwd("type", _tdef_rules)
     _tdef_rules.insert(0, ("type", "?"))
-    # the TYPEDEF substatement table (draft-ietf-dtn-adm-yang) allows
-    # if-feature; the base YANG grammar does not provide it under typedef
+    # allow if-feature under a plain typedef: the AMM TYPEDEF object
+    # allows it, but the base YANG grammar does not provide it
     _tdef_rules.insert(0, ("if-feature", "?"))
     grammar.add_to_stmts_rules(
         ["typedef"],
         [((MODULE_NAME, "enum"), "?")] + type_use("typedef", native_type=False),
     )
-    # AMM refinement sub-statements under the native type statement
-    # (migration: mirrors the refinements allowed under amm:type, minus
-    # units, which the native type statement does not carry).  The AMM
-    # keywords come first so the canonical order keeps them before the
-    # native ones, as used in converted modules
-    # (e.g. display-hint before length).
+    # AMM refinement sub-statements under the native type statement,
+    # mirroring the refinements allowed under amm:type, minus units,
+    # which the native type statement does not carry.  The AMM
+    # keywords come first so they precede the native ones in the
+    # canonical order (e.g. display-hint before length).
     _amm_refines = [
         ((MODULE_NAME, "display-hint"), "?"),
         ((MODULE_NAME, "int-labels"), "?"),
@@ -157,9 +153,9 @@ def pyang_plugin_init():
     ]
     _arg, _type_rules = grammar.stmt_map["type"]
     _rewrite_type_interleave(_type_rules, _amm_refines)
-    # AMM extensions for the native identity statement (migration:
-    # mirrors the amm:ident object substatements that have no native
-    # YANG equivalent: the code point, the abstract marking, and the
+    # AMM extensions for the native identity statement: the
+    # amm:ident object sub-statements that have no native YANG
+    # equivalent (the code point, the abstract marking, and the
     # formal parameters).  'base' stays a native keyword.
     grammar.add_to_stmts_rules(
         ["identity"],
@@ -171,8 +167,8 @@ def pyang_plugin_init():
     )
     # Register the native identity as a children-carrying keyword so
     # the expand_1 phase recurses through it: AMM data keywords
-    # (parameter, tblt, column, ...) nested under a converted identity
-    # still need their i_children populated for the decoder.
+    # (parameter, tblt, column, ...) nested under an identity still
+    # need their i_children populated for the decoder.
     statements.add_keyword_with_children("identity")
     # Extension argument types
     syntax.add_arg_type("ARI", AriChecker())
@@ -240,9 +236,9 @@ def pyang_plugin_init():
         _stmt_check_documentation,
     )
 
-    # A native 'base' under 'type' is an IDENT refinement in the AMM
-    # mapping: wrap the base 'type' validator to drop the BAD_RESTRICTION
-    # errors pyang raises for it (see _amm_type_validator).
+    # A native 'base' under 'type' is an IDENT refinement.  Wrap the
+    # base 'type' validator to drop the BAD_RESTRICTION errors pyang
+    # raises for it (see _amm_type_validator).
     _orig_v_type_type = statements._validation_map.get(("type_2", "type"))
     if _orig_v_type_type is not None:
         statements._validation_map[("type_2", "type")] = _amm_type_validator(_orig_v_type_type)
@@ -404,7 +400,7 @@ def type_use(parent: str, native_type: bool = True) -> List:
         [((MODULE_NAME, "type"), "1")],
     ]
     if native_type:
-        # native YANG type (migration: coexists with amm:type)
+        # native YANG type, alongside amm:type
         opts.append([("type", "1")])
     opts += [
         [((MODULE_NAME, "ulist"), "1")],
@@ -909,11 +905,12 @@ def _stmt_check_intlabels(ctx: context.Context, stmt: statements.Statement):
 
 
 def _type_is_ident(ctx: context.Context, stmt: statements.Statement) -> bool:
-    """Check a native 'type' statement for the AMM ident ARITYPE.
+    """Check whether a native 'type' statement resolves to the AMM ident ARITYPE.
 
-    Follows the named type through any chain of TYPEDEF objects
-    (bounded) to see whether it resolves to the 'ident' built-in in
-    ietf-amm, the home of the AMM ARITYPE named types.
+    Follows the named type through a chain of TYPEDEF objects (at
+    most four deep) to see whether it resolves to the 'ident' named
+    type in ietf-amm, the module that defines the AMM ARITYPE named
+    types.
     """
     tdef = getattr(stmt, "i_typedef", None)
     seen = set()
@@ -922,7 +919,7 @@ def _type_is_ident(ctx: context.Context, stmt: statements.Statement) -> bool:
             return False
         seen.add(tdef)
         if tdef.i_module.arg == MODULE_NAME:
-            # ietf-amm is the home of the AMM ARITYPE named types
+            # ietf-amm defines the AMM ARITYPE named types
             return tdef.arg == "ident"
         # follow the TYPEDEF object's own type statement
         inner = tdef.search_one("type")
@@ -940,8 +937,8 @@ def _type_is_ident(ctx: context.Context, stmt: statements.Statement) -> bool:
 def _stmt_check_enum_unique(ctx: context.Context, stmt: statements.Statement):
     for obj_kywd in AMM_OBJ_NAMES:
         obj_stmts = stmt.search(obj_kywd)
-        # (migration) native identities with an AMM code point share
-        # the IDENT object section with amm:ident objects
+        # native identities carrying an AMM code point are IDENT
+        # objects too, so include them in the uniqueness check
         if obj_kywd == (MODULE_NAME, "ident"):
             obj_stmts = list(obj_stmts) + [
                 i for i in stmt.search("identity") if i.search_one((MODULE_NAME, "enum")) is not None

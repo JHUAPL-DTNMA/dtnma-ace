@@ -181,8 +181,8 @@ class AriTextDecoder:
 def _native_base_ari(ari_dec: "AriTextDecoder", stmt: pyang.statements.Statement) -> ARI:
     """Resolve a native 'base' statement to the ARI of its IDENT object.
 
-    :param ari_dec: The ARI text decoder (namespace-relative).
-    :param stmt: The base statement (pyang-resolved).
+    :param ari_dec: The ARI text decoder.
+    :param stmt: The base statement, with its identity reference resolved by pyang.
     :return: The ARI of the referenced IDENT object.
     """
     ident_stmt = getattr(stmt, "i_identity", None)
@@ -222,7 +222,7 @@ class TypingDecoder:
     def __init__(self, ari_dec: AriTextDecoder):
         self._type_handlers = {
             (AMM_MOD, "type"): self._handle_type,
-            # native YANG type (migration: coexists with amm:type)
+            # native YANG type, alongside amm:type
             "type": self._handle_native_type,
             (AMM_MOD, "ulist"): self._handle_ulist,
             (AMM_MOD, "dlist"): self._handle_dlist,
@@ -288,11 +288,13 @@ class TypingDecoder:
     def _handle_native_type(self, stmt: pyang.statements.Statement) -> SemType:
         """Decode a native YANG type statement as a semantic type.
 
-        Migration support for modules converted from amm:type.  The
-        referenced named type is resolved by pyang (stmt.i_typedef)
-        and mapped to the ARI text form that the amm:type statement
-        used: named types from ietf-amm are ARITYPE values, other
-        named types are TYPEDEF object references.
+        The type statement's argument names a YANG named type,
+        which pyang resolves to a typedef statement
+        (stmt.i_typedef).  The typedef is mapped to an ARI:
+        named types from ietf-amm map to ARITYPE values
+        (e.g. /ARITYPE/ident), and named types from any other
+        module map to a TYPEDEF object in that module (e.g.
+        ./TYPEDEF/my-type or //example/mod/TYPEDEF/my-type).
         """
         if stmt.arg == "union":
             members = [t for t in stmt.substmts if t.keyword == "type"]
@@ -305,7 +307,7 @@ class TypingDecoder:
             raise RuntimeError(f"native type reference {stmt.arg!r} does not resolve to a named type")
 
         if tdef.i_module.arg == AMM_MOD:
-            # AMM built-in, value-class, or object-reference type
+            # ietf-amm named types map to ARITYPE values
             text = f"/ARITYPE/{tdef.arg}"
         elif tdef.i_module.arg == stmt.i_module.arg:
             # local TYPEDEF object
@@ -325,7 +327,7 @@ class TypingDecoder:
         return typeobj
 
     def _apply_refinements(self, typeobj: TypeUse, stmt: pyang.statements.Statement):
-        # keep constraints in the same order as refinement statements
+        # apply refinements in a fixed order
         for kywd in self._TYPE_REFINE_KWDS:
             rfn = stmt.search_one(kywd)
             if rfn is None:
@@ -365,7 +367,7 @@ class TypingDecoder:
         typeobj.constraints.append(IdentRefBase(base_text=rfn.arg, base_ari=ari))
 
     def _refine_native_base(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
-        # (migration) native base refinement on an ident type
+        # native 'base' refinement: a reference to a native identity
         ari = _native_base_ari(self._ari_dec, rfn)
         typeobj.constraints.append(IdentRefBase(base_text=rfn.arg, base_ari=ari))
 
@@ -568,8 +570,8 @@ class Decoder:
 
         if issubclass(cls, ParamMixin):
             orm_val = TypeNameList()
-            # (migration) native identity statements lack i_children;
-            # fall back to their direct substatements
+            # native identity statements have no i_children;
+            # use their direct substatements
             children = getattr(stmt, "i_children", None) or stmt.substmts
             for param_stmt in stmt.search((AMM_MOD, "parameter"), children=children):
                 try:
@@ -615,8 +617,7 @@ class Decoder:
                 obj.bases.append(base)
 
             for base_stmt in stmt.search("base"):
-                # (migration) native base: a module-qualified identity
-                # reference resolved by pyang
+                # native 'base': a native identity reference resolved by pyang
                 base = IdentBase()
                 base.base_text = base_stmt.arg
                 ari = _native_base_ari(self._ari_dec, base_stmt)
@@ -756,17 +757,18 @@ class Decoder:
         sec_kywd = KEYWORDS[orm_cls]
 
         if orm_cls is Typedef:
-            # TYPEDEF objects are amm:typedef objects, or (migration)
-            # native typedefs outside of ietf-amm, which is the home of
-            # the AMM built-in named types rather than TYPEDEF objects.
+            # TYPEDEF objects are amm:typedef statements, plus native
+            # typedefs carrying an AMM code point.  Native typedefs inside
+            # ietf-amm are ietf-amm's built-in named types, not TYPEDEF
+            # objects.
             yang_stmts = module.search(sec_kywd)
             if module.arg != AMM_MOD:
                 yang_stmts += [
                     stmt for stmt in module.search("typedef") if stmt.search_one((AMM_MOD, "enum")) is not None
                 ]
         elif orm_cls is Ident:
-            # IDENT objects are amm:ident objects, or (migration)
-            # native identities that carry the AMM code point.
+            # IDENT objects are amm:ident statements, plus native
+            # identities carrying an AMM code point.
             yang_stmts = module.search(sec_kywd)
             yang_stmts += [stmt for stmt in module.search("identity") if stmt.search_one((AMM_MOD, "enum")) is not None]
         else:
