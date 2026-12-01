@@ -231,6 +231,16 @@ class TypingDecoder:
             (AMM_MOD, "union"): self._handle_union,
             (AMM_MOD, "seq"): self._handle_seq,
         }
+        self._refine_handlers = {
+            "units": self._refine_units,
+            "length": self._refine_length,
+            "pattern": self._refine_pattern,
+            "range": self._refine_range,
+            (AMM_MOD, "int-labels"): self._refine_int_labels,
+            (AMM_MOD, "cddl"): self._refine_cddl,
+            (AMM_MOD, "base"): self._refine_amm_base,
+            "base": self._refine_native_base,
+        }
         self._ari_dec = ari_dec
 
     def _get_ari(self, text: str) -> ARI:
@@ -316,40 +326,48 @@ class TypingDecoder:
 
     def _apply_refinements(self, typeobj: TypeUse, stmt: pyang.statements.Statement):
         # keep constraints in the same order as refinement statements
-        refinements = list(filter(None, [stmt.search_one(kywd) for kywd in self._TYPE_REFINE_KWDS]))
-        for rfn in refinements:
-            if rfn.keyword == "units":
-                typeobj.units = rfn.arg.strip()
-            elif rfn.keyword == "length":
-                ranges = range_from_text(rfn.arg)
-                typeobj.constraints.append(StringLength(ranges=ranges))
-            elif rfn.keyword == "pattern":
-                typeobj.constraints.append(TextPattern(pattern=rfn.arg))
-            elif rfn.keyword == "range":
-                ranges = range_from_text(rfn.arg)
-                typeobj.constraints.append(NumericRange(ranges=ranges))
-            elif rfn.keyword == (AMM_MOD, "int-labels"):
-                enum_stmts = rfn.search("enum")
-                bit_stmts = rfn.search("bit")
-                if enum_stmts and bit_stmts:
-                    raise RuntimeError("Cannot specify both enum and bit values")
-                if enum_stmts:
-                    labels = {int(stmt.search_one("value").arg): stmt.arg for stmt in enum_stmts}
-                    typeobj.constraints.append(IntegerEnums(values=labels))
-                if bit_stmts:
-                    labels = {int(stmt.search_one("position").arg): stmt.arg for stmt in bit_stmts}
-                    mask = sum((1 << pos) for pos in labels.keys())
-                    typeobj.constraints.append(IntegerBits(labels, mask))
-            elif rfn.keyword == (AMM_MOD, "cddl"):
-                typeobj.constraints.append(CborCddl(text=rfn.arg))
-            elif rfn.keyword == (AMM_MOD, "base"):
-                text = rfn.arg
-                ari = self._get_ari(text)
-                typeobj.constraints.append(IdentRefBase(base_text=text, base_ari=ari))
-            elif rfn.keyword == "base":
-                # (migration) native base refinement on an ident type
-                ari = _native_base_ari(self._ari_dec, rfn)
-                typeobj.constraints.append(IdentRefBase(base_text=rfn.arg, base_ari=ari))
+        for kywd in self._TYPE_REFINE_KWDS:
+            rfn = stmt.search_one(kywd)
+            if rfn is None:
+                continue
+            self._refine_handlers[kywd](typeobj, rfn)
+
+    def _refine_units(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
+        typeobj.units = rfn.arg.strip()
+
+    def _refine_length(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
+        typeobj.constraints.append(StringLength(ranges=range_from_text(rfn.arg)))
+
+    def _refine_pattern(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
+        typeobj.constraints.append(TextPattern(pattern=rfn.arg))
+
+    def _refine_range(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
+        typeobj.constraints.append(NumericRange(ranges=range_from_text(rfn.arg)))
+
+    def _refine_int_labels(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
+        enum_stmts = rfn.search("enum")
+        bit_stmts = rfn.search("bit")
+        if enum_stmts and bit_stmts:
+            raise RuntimeError("Cannot specify both enum and bit values")
+        if enum_stmts:
+            labels = {int(sub.search_one("value").arg): sub.arg for sub in enum_stmts}
+            typeobj.constraints.append(IntegerEnums(values=labels))
+        if bit_stmts:
+            labels = {int(sub.search_one("position").arg): sub.arg for sub in bit_stmts}
+            mask = sum((1 << pos) for pos in labels.keys())
+            typeobj.constraints.append(IntegerBits(labels, mask))
+
+    def _refine_cddl(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
+        typeobj.constraints.append(CborCddl(text=rfn.arg))
+
+    def _refine_amm_base(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
+        ari = self._get_ari(rfn.arg)
+        typeobj.constraints.append(IdentRefBase(base_text=rfn.arg, base_ari=ari))
+
+    def _refine_native_base(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
+        # (migration) native base refinement on an ident type
+        ari = _native_base_ari(self._ari_dec, rfn)
+        typeobj.constraints.append(IdentRefBase(base_text=rfn.arg, base_ari=ari))
 
     def _handle_ulist(self, stmt: pyang.statements.Statement) -> SemType:
         typeobj = UniformList(base=self.decode(stmt))

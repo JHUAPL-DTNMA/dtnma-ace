@@ -45,10 +45,75 @@ MODULE_NAME = "ietf-amm"
 """ Extension module name to hook onto """
 MODULE_PREFIX = "amm"
 """ Extension prefix """
+INTERLEAVE = "$interleave"
+""" pyang grammar rule marker for interleaved sub-statement groups """
 
 
 class DtnmaAmmPlugin(plugin.PyangPlugin):
     """This plugin is just validation."""
+
+
+def _choice_keywords(groups: List[Tuple]) -> List:
+    """Flatten a $choice rule's keyword groups into unique keywords.
+
+    :param groups: The keyword groups of a $choice rule.
+    :return: The keywords in group order, without duplicates.
+    """
+    kws = []
+    for grp in groups:
+        for k in grp:
+            if k not in kws:
+                kws.append(k)
+    return kws
+
+
+def _rewrite_type_interleave(type_rules: List, amm_refines: List) -> None:
+    """Replace the 'type' sub-statement $choice with an $interleave.
+
+    The base YANG grammar gives 'type' a $choice of refinement keywords.
+    A $choice is consumed by the first branch that matches a
+    sub-statement, which would forbid the AMM + native refinement
+    combinations that the amm:type interleave allowed.  Interleaving the
+    AMM refinement keywords with the native ones preserves those
+    combinations.
+
+    :param type_rules: The 'type' statement rule list, rewritten in place.
+    :param amm_refines: The AMM refinement sub-statements, kept first so
+        the canonical order has them before the native ones, as used in
+        converted modules (e.g. display-hint before length).
+    """
+    for i, rule in enumerate(type_rules):
+        if isinstance(rule, tuple) and rule[0] == "$choice":
+            type_rules[i] = (INTERLEAVE, amm_refines + _choice_keywords(rule[1]))
+
+
+def _amm_type_validator(orig_check) -> callable:
+    """Build a 'type' validator that relaxes BAD_RESTRICTION for AMM ident types.
+
+    A native 'base' under 'type' is an IDENT refinement in the AMM
+    mapping.  The base YANG grammar only allows the 'base' restriction
+    on 'type identityref' and rejects it elsewhere with
+    BAD_RESTRICTION, so drop that error when the type resolves to the
+    AMM ident ARITYPE (directly or through a chain of TYPEDEF named
+    types).
+
+    :param orig_check: The original 'type' validator to wrap.
+    :return: The AMM-aware 'type' validator.
+    """
+
+    def v_type_type(ctx: context.Context, stmt: statements.Statement):
+        orig_check(ctx, stmt)
+        if not _type_is_ident(ctx, stmt):
+            return
+        _drop_ident_base_restrictions(ctx, stmt)
+
+    return v_type_type
+
+
+def _drop_ident_base_restrictions(ctx: context.Context, stmt: statements.Statement) -> None:
+    """Drop BAD_RESTRICTION errors for a type statement's native 'base' sub-statements."""
+    bases = [(base.pos.ref, base.pos.line) for base in stmt.search("base")]
+    ctx.errors = [err for err in ctx.errors if not (err[1] == "BAD_RESTRICTION" and (err[0].ref, err[0].line) in bases)]
 
 
 def pyang_plugin_init():
@@ -77,13 +142,9 @@ def pyang_plugin_init():
     )
     # AMM refinement sub-statements under the native type statement
     # (migration: mirrors the refinements allowed under amm:type, minus
-    # units, which the native type statement does not carry).  The base
-    # YANG type refinement $choice is replaced by an interleave of the
-    # same native keywords plus the AMM ones: a $choice is consumed by
-    # the first branch that matches a sub-statement, which forbids the
-    # AMM + native refinement combinations that the amm:type interleave
-    # allowed.  The AMM keywords come first so the canonical order keeps
-    # them before the native ones, as used in converted modules
+    # units, which the native type statement does not carry).  The AMM
+    # keywords come first so the canonical order keeps them before the
+    # native ones, as used in converted modules
     # (e.g. display-hint before length).
     _amm_refines = [
         ((MODULE_NAME, "display-hint"), "?"),
@@ -95,14 +156,7 @@ def pyang_plugin_init():
         ("base", "*"),
     ]
     _arg, _type_rules = grammar.stmt_map["type"]
-    for _i, _rule in enumerate(_type_rules):
-        if isinstance(_rule, tuple) and _rule[0] == "$choice":
-            _kws = []
-            for _grp in _rule[1]:
-                for _k in _grp:
-                    if _k not in _kws:
-                        _kws.append(_k)
-            _type_rules[_i] = ("$interleave", _amm_refines + _kws)
+    _rewrite_type_interleave(_type_rules, _amm_refines)
     # AMM extensions for the native identity statement (migration:
     # mirrors the amm:ident object substatements that have no native
     # YANG equivalent: the code point, the abstract marking, and the
@@ -139,7 +193,7 @@ def pyang_plugin_init():
     # AMM object extensions with preferred canonicalization order
     grammar.add_to_stmts_rules(
         ["module", "submodule"],
-        [("$interleave", [(name, "*") for name in AMM_OBJ_NAMES])],
+        [(INTERLEAVE, [(name, "*") for name in AMM_OBJ_NAMES])],
     )
     # order of semantic type statements must be preserved because union and
     # dlist both depend on order
@@ -187,24 +241,11 @@ def pyang_plugin_init():
     )
 
     # A native 'base' under 'type' is an IDENT refinement in the AMM
-    # mapping.  The base YANG grammar only allows the 'base'
-    # restriction on 'type identityref' and rejects it elsewhere with
-    # BAD_RESTRICTION, so drop that error when the type resolves to
-    # the AMM ident ARITYPE (directly or through a chain of TYPEDEF
-    # named types).
+    # mapping: wrap the base 'type' validator to drop the BAD_RESTRICTION
+    # errors pyang raises for it (see _amm_type_validator).
     _orig_v_type_type = statements._validation_map.get(("type_2", "type"))
     if _orig_v_type_type is not None:
-
-        def _amm_v_type_type(ctx: context.Context, stmt: statements.Statement):
-            _orig_v_type_type(ctx, stmt)
-            if not _type_is_ident(ctx, stmt):
-                return
-            for base in stmt.search("base"):
-                for err in list(ctx.errors):
-                    if err[1] == "BAD_RESTRICTION" and err[0].ref == base.pos.ref and err[0].line == base.pos.line:
-                        ctx.errors.remove(err)
-
-        statements._validation_map[("type_2", "type")] = _amm_v_type_type
+        statements._validation_map[("type_2", "type")] = _amm_type_validator(_orig_v_type_type)
 
     # Register special error codes
     error.add_error_code(
@@ -389,7 +430,7 @@ MODULE_EXTENSIONS = (
         "ARI",
         subs=[
             (
-                "$interleave",
+                INTERLEAVE,
                 [
                     ("units", "?"),
                     ((MODULE_NAME, "display-hint"), "?"),
@@ -424,7 +465,7 @@ MODULE_EXTENSIONS = (
         subs=[
             ("description", "?"),
             ("reference", "?"),
-            ("$interleave", type_use("dlist")),
+            (INTERLEAVE, type_use("dlist")),
         ],
     ),
     Ext(
@@ -479,7 +520,7 @@ MODULE_EXTENSIONS = (
             ("description", "?"),
             ("reference", "?"),
             (
-                "$interleave",
+                INTERLEAVE,
                 [
                     ("min-elements", "?"),
                     ("max-elements", "?"),
@@ -510,7 +551,7 @@ MODULE_EXTENSIONS = (
         subs=[
             ("description", "?"),
             ("reference", "?"),
-            ("$interleave", type_use("union")),
+            (INTERLEAVE, type_use("union")),
         ],
     ),
     # Type narrowing extensions
@@ -557,7 +598,7 @@ MODULE_EXTENSIONS = (
             OBJ_SUBS_PRE
             + [
                 (
-                    "$interleave",
+                    INTERLEAVE,
                     [
                         ((MODULE_NAME, "parameter"), "*"),
                         ("uses", "*"),
@@ -577,7 +618,7 @@ MODULE_EXTENSIONS = (
             OBJ_SUBS_PRE
             + [
                 (
-                    "$interleave",
+                    INTERLEAVE,
                     [
                         ((MODULE_NAME, "parameter"), "*"),
                         ("uses", "*"),
@@ -596,7 +637,7 @@ MODULE_EXTENSIONS = (
             OBJ_SUBS_PRE
             + [
                 (
-                    "$interleave",
+                    INTERLEAVE,
                     [
                         ((MODULE_NAME, "parameter"), "*"),
                         ("uses", "*"),
@@ -614,7 +655,7 @@ MODULE_EXTENSIONS = (
             + type_use("var")
             + [
                 (
-                    "$interleave",
+                    INTERLEAVE,
                     [
                         ((MODULE_NAME, "parameter"), "*"),
                         ("uses", "*"),
@@ -631,7 +672,7 @@ MODULE_EXTENSIONS = (
             OBJ_SUBS_PRE
             + [
                 (
-                    "$interleave",
+                    INTERLEAVE,
                     [
                         ((MODULE_NAME, "parameter"), "*"),
                         ("uses", "*"),
@@ -659,14 +700,14 @@ MODULE_EXTENSIONS = (
             OBJ_SUBS_PRE
             + [
                 (
-                    "$interleave",
+                    INTERLEAVE,
                     [
                         ((MODULE_NAME, "parameter"), "*"),
                         ("uses", "*"),
                     ],
                 ),
                 (
-                    "$interleave",
+                    INTERLEAVE,
                     [
                         ((MODULE_NAME, "operand"), "*"),
                         ("uses", "*"),
