@@ -32,7 +32,7 @@ import io
 from dataclasses import dataclass, field
 from typing import List, Tuple
 
-from pyang import context, error, grammar, plugin, statements, syntax
+from pyang import context, error, grammar, plugin, statements, syntax, util
 from pyang.util import keyword_to_str
 
 # Use ARI processing library when possible
@@ -45,10 +45,73 @@ MODULE_NAME = "ietf-amm"
 """ Extension module name to hook onto """
 MODULE_PREFIX = "amm"
 """ Extension prefix """
+INTERLEAVE = "$interleave"
+""" pyang grammar rule marker for interleaved sub-statement groups """
 
 
 class DtnmaAmmPlugin(plugin.PyangPlugin):
     """This plugin is just validation."""
+
+
+def _choice_keywords(groups: List[Tuple]) -> List:
+    """Flatten a $choice rule's keyword groups into unique keywords.
+
+    :param groups: The keyword groups of a $choice rule.
+    :return: The keywords in group order, without duplicates.
+    """
+    kws = []
+    for grp in groups:
+        for k in grp:
+            if k not in kws:
+                kws.append(k)
+    return kws
+
+
+def _rewrite_type_interleave(type_rules: List, amm_refines: List) -> None:
+    """Replace the 'type' sub-statement $choice with an $interleave.
+
+    The base YANG grammar gives 'type' a $choice of refinement
+    keywords.  A $choice allows at most one keyword group, so it
+    forbids mixing AMM and native refinement keywords.  Interleaving
+    the two lists allows the mix.
+
+    :param type_rules: The 'type' statement rule list, rewritten in place.
+    :param amm_refines: The AMM refinement sub-statements.  They come
+        before the native keywords in the canonical order
+        (e.g. display-hint before length).
+    """
+    for i, rule in enumerate(type_rules):
+        if isinstance(rule, tuple) and rule[0] == "$choice":
+            type_rules[i] = (INTERLEAVE, amm_refines + _choice_keywords(rule[1]))
+
+
+def _amm_type_validator(orig_check) -> callable:
+    """Build a 'type' validator that relaxes BAD_RESTRICTION for AMM ident types.
+
+    A native 'base' under 'type' is an IDENT refinement.  The base
+    YANG grammar only allows the 'base' restriction on
+    'type identityref' and rejects it elsewhere with
+    BAD_RESTRICTION, so this wrapper removes those errors when the
+    type resolves to the AMM ident ARITYPE, directly or through a
+    chain of named types.
+
+    :param orig_check: The original 'type' validator to wrap.
+    :return: The AMM-aware 'type' validator.
+    """
+
+    def v_type_type(ctx: context.Context, stmt: statements.Statement):
+        orig_check(ctx, stmt)
+        if not _type_is_ident(ctx, stmt):
+            return
+        _drop_ident_base_restrictions(ctx, stmt)
+
+    return v_type_type
+
+
+def _drop_ident_base_restrictions(ctx: context.Context, stmt: statements.Statement) -> None:
+    """Drop BAD_RESTRICTION errors for a type statement's native 'base' sub-statements."""
+    bases = [(base.pos.ref, base.pos.line) for base in stmt.search("base")]
+    ctx.errors = [err for err in ctx.errors if not (err[1] == "BAD_RESTRICTION" and (err[0].ref, err[0].line) in bases)]
 
 
 def pyang_plugin_init():
@@ -57,6 +120,56 @@ def pyang_plugin_init():
 
     # Register that we handle extensions from the associated YANG module
     grammar.register_extension_module(MODULE_NAME)
+    # ADM modules may define value types as plain YANG typedefs.
+    # Allow an amm:enum sub-statement inside a plain typedef body,
+    # as under amm:typedef objects, and allow the semantic type
+    # statements (other than the native type, which the YANG grammar
+    # already provides) under the plain typedef.  The native type is
+    # optional: a TYPEDEF object may name its semantic type with an
+    # AMM statement (e.g. amm:ulist) instead.
+    _arg, _tdef_rules = grammar.stmt_map["typedef"]
+    _tdef_rules[:] = grammar.spec_del_kwd("type", _tdef_rules)
+    _tdef_rules.insert(0, ("type", "?"))
+    # allow if-feature under a plain typedef: the AMM TYPEDEF object
+    # allows it, but the base YANG grammar does not provide it
+    _tdef_rules.insert(0, ("if-feature", "?"))
+    grammar.add_to_stmts_rules(
+        ["typedef"],
+        [((MODULE_NAME, "enum"), "?")] + type_use("typedef", native_type=False),
+    )
+    # AMM refinement sub-statements under the native type statement,
+    # mirroring the refinements allowed under amm:type, minus units,
+    # which the native type statement does not carry.  The AMM
+    # keywords come first so they precede the native ones in the
+    # canonical order (e.g. display-hint before length).
+    _amm_refines = [
+        ((MODULE_NAME, "display-hint"), "?"),
+        ((MODULE_NAME, "int-labels"), "?"),
+        ((MODULE_NAME, "cddl"), "?"),
+        ((MODULE_NAME, "base"), "*"),
+        # native base: an IDENT refinement on the type statement;
+        # pyang's BAD_RESTRICTION for it is relaxed below
+        ("base", "*"),
+    ]
+    _arg, _type_rules = grammar.stmt_map["type"]
+    _rewrite_type_interleave(_type_rules, _amm_refines)
+    # AMM extensions for the native identity statement: the
+    # amm:ident object sub-statements that have no native YANG
+    # equivalent (the code point, the abstract marking, and the
+    # formal parameters).  'base' stays a native keyword.
+    grammar.add_to_stmts_rules(
+        ["identity"],
+        [
+            ((MODULE_NAME, "enum"), "?"),
+            ((MODULE_NAME, "abstract"), "?"),
+            ((MODULE_NAME, "parameter"), "*"),
+        ],
+    )
+    # Register the native identity as a children-carrying keyword so
+    # the expand_1 phase recurses through it: AMM data keywords
+    # (parameter, tblt, column, ...) nested under an identity still
+    # need their i_children populated for the decoder.
+    statements.add_keyword_with_children("identity")
     # Extension argument types
     syntax.add_arg_type("ARI", AriChecker())
 
@@ -76,7 +189,7 @@ def pyang_plugin_init():
     # AMM object extensions with preferred canonicalization order
     grammar.add_to_stmts_rules(
         ["module", "submodule"],
-        [("$interleave", [(name, "*") for name in AMM_OBJ_NAMES])],
+        [(INTERLEAVE, [(name, "*") for name in AMM_OBJ_NAMES])],
     )
     # order of semantic type statements must be preserved because union and
     # dlist both depend on order
@@ -122,6 +235,13 @@ def pyang_plugin_init():
         ),
         _stmt_check_documentation,
     )
+
+    # A native 'base' under 'type' is an IDENT refinement.  Wrap the
+    # base 'type' validator to drop the BAD_RESTRICTION errors pyang
+    # raises for it (see _amm_type_validator).
+    _orig_v_type_type = statements._validation_map.get(("type_2", "type"))
+    if _orig_v_type_type is not None:
+        statements._validation_map[("type_2", "type")] = _amm_type_validator(_orig_v_type_type)
 
     # Register special error codes
     error.add_error_code(
@@ -252,6 +372,7 @@ MODULE_STMT_ALLOW = (
     "extension",
     "feature",
     "grouping",
+    "identity",
     "import",
     "include",
     "namespace",
@@ -259,21 +380,29 @@ MODULE_STMT_ALLOW = (
     "prefix",
     "reference",
     "revision",
+    "typedef",
     "yang-version",
     (MODULE_NAME, "enum"),
 ) + AMM_OBJ_NAMES
 """ Allowed statements at the ADM module level. """
 
 
-def type_use(parent: str) -> List:
+def type_use(parent: str, native_type: bool = True) -> List:
     """Get a list of type-use substatements for a particular parent.
 
     :param parent: The parent statement keyword.
+    :param native_type: Include the native YANG type statement in the
+        choice (omit it when the parent's grammar already provides it).
     :return: Choice of semantic type substatements.
     """
     opts = [
         [("uses", "1")],
         [((MODULE_NAME, "type"), "1")],
+    ]
+    if native_type:
+        # native YANG type, alongside amm:type
+        opts.append([("type", "1")])
+    opts += [
         [((MODULE_NAME, "ulist"), "1")],
         [((MODULE_NAME, "dlist"), "1")],
         [((MODULE_NAME, "umap"), "1")],
@@ -297,7 +426,7 @@ MODULE_EXTENSIONS = (
         "ARI",
         subs=[
             (
-                "$interleave",
+                INTERLEAVE,
                 [
                     ("units", "?"),
                     ((MODULE_NAME, "display-hint"), "?"),
@@ -332,7 +461,7 @@ MODULE_EXTENSIONS = (
         subs=[
             ("description", "?"),
             ("reference", "?"),
-            ("$interleave", type_use("dlist")),
+            (INTERLEAVE, type_use("dlist")),
         ],
     ),
     Ext(
@@ -387,7 +516,7 @@ MODULE_EXTENSIONS = (
             ("description", "?"),
             ("reference", "?"),
             (
-                "$interleave",
+                INTERLEAVE,
                 [
                     ("min-elements", "?"),
                     ("max-elements", "?"),
@@ -418,7 +547,7 @@ MODULE_EXTENSIONS = (
         subs=[
             ("description", "?"),
             ("reference", "?"),
-            ("$interleave", type_use("union")),
+            (INTERLEAVE, type_use("union")),
         ],
     ),
     # Type narrowing extensions
@@ -465,7 +594,7 @@ MODULE_EXTENSIONS = (
             OBJ_SUBS_PRE
             + [
                 (
-                    "$interleave",
+                    INTERLEAVE,
                     [
                         ((MODULE_NAME, "parameter"), "*"),
                         ("uses", "*"),
@@ -485,7 +614,7 @@ MODULE_EXTENSIONS = (
             OBJ_SUBS_PRE
             + [
                 (
-                    "$interleave",
+                    INTERLEAVE,
                     [
                         ((MODULE_NAME, "parameter"), "*"),
                         ("uses", "*"),
@@ -504,7 +633,7 @@ MODULE_EXTENSIONS = (
             OBJ_SUBS_PRE
             + [
                 (
-                    "$interleave",
+                    INTERLEAVE,
                     [
                         ((MODULE_NAME, "parameter"), "*"),
                         ("uses", "*"),
@@ -522,7 +651,7 @@ MODULE_EXTENSIONS = (
             + type_use("var")
             + [
                 (
-                    "$interleave",
+                    INTERLEAVE,
                     [
                         ((MODULE_NAME, "parameter"), "*"),
                         ("uses", "*"),
@@ -539,7 +668,7 @@ MODULE_EXTENSIONS = (
             OBJ_SUBS_PRE
             + [
                 (
-                    "$interleave",
+                    INTERLEAVE,
                     [
                         ((MODULE_NAME, "parameter"), "*"),
                         ("uses", "*"),
@@ -567,14 +696,14 @@ MODULE_EXTENSIONS = (
             OBJ_SUBS_PRE
             + [
                 (
-                    "$interleave",
+                    INTERLEAVE,
                     [
                         ((MODULE_NAME, "parameter"), "*"),
                         ("uses", "*"),
                     ],
                 ),
                 (
-                    "$interleave",
+                    INTERLEAVE,
                     [
                         ((MODULE_NAME, "operand"), "*"),
                         ("uses", "*"),
@@ -775,10 +904,47 @@ def _stmt_check_intlabels(ctx: context.Context, stmt: statements.Statement):
             seen.add(got)
 
 
+def _type_is_ident(ctx: context.Context, stmt: statements.Statement) -> bool:
+    """Check whether a native 'type' statement resolves to the AMM ident ARITYPE.
+
+    Follows the named type through a chain of TYPEDEF objects (at
+    most four deep) to see whether it resolves to the 'ident' named
+    type in ietf-amm, the module that defines the AMM ARITYPE named
+    types.
+    """
+    tdef = getattr(stmt, "i_typedef", None)
+    seen = set()
+    while tdef is not None and len(seen) < 4:
+        if tdef in seen:
+            return False
+        seen.add(tdef)
+        if tdef.i_module.arg == MODULE_NAME:
+            # ietf-amm defines the AMM ARITYPE named types
+            return tdef.arg == "ident"
+        # follow the TYPEDEF object's own type statement
+        inner = tdef.search_one("type")
+        if inner is None:
+            return False
+        prefix, name = util.split_identifier(inner.arg)
+        if prefix is None:
+            tdef = tdef.i_module.i_typedefs.get(name)
+        else:
+            pmod = util.prefix_to_module(tdef.i_module, prefix, inner.pos, ctx.errors)
+            tdef = pmod.i_typedefs.get(name) if pmod else None
+    return False
+
+
 def _stmt_check_enum_unique(ctx: context.Context, stmt: statements.Statement):
     for obj_kywd in AMM_OBJ_NAMES:
+        obj_stmts = stmt.search(obj_kywd)
+        # native identities carrying an AMM code point are IDENT
+        # objects too, so include them in the uniqueness check
+        if obj_kywd == (MODULE_NAME, "ident"):
+            obj_stmts = list(obj_stmts) + [
+                i for i in stmt.search("identity") if i.search_one((MODULE_NAME, "enum")) is not None
+            ]
         seen_enum = set()
-        for obj_stmt in stmt.search(obj_kywd):
+        for obj_stmt in obj_stmts:
             enum_stmt = obj_stmt.search_one((MODULE_NAME, "enum"))
             if enum_stmt is None:
                 continue

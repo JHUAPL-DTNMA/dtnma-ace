@@ -178,6 +178,33 @@ class AriTextDecoder:
         return ari
 
 
+def _native_base_ari(ari_dec: "AriTextDecoder", stmt: pyang.statements.Statement) -> ARI:
+    """Resolve a native 'base' statement to the ARI of its IDENT object.
+
+    :param ari_dec: The ARI text decoder.
+    :param stmt: The base statement, with its identity reference resolved by pyang.
+    :return: The ARI of the referenced IDENT object.
+    """
+    ident_stmt = getattr(stmt, "i_identity", None)
+    if ident_stmt is None:
+        raise RuntimeError(f"base reference {stmt.arg!r} does not resolve to an identity")
+    def_mod = ident_stmt.i_module
+    if def_mod is stmt.i_module:
+        # same-module identity reference
+        ari_text = f"./IDENT/{ident_stmt.arg}"
+    else:
+        # cross-module identity reference
+        ns_stmt = def_mod.search_one("namespace")
+        if ns_stmt is None:
+            raise RuntimeError(f"base reference {stmt.arg!r} is in a module without a namespace")
+        ns = ns_stmt.arg.removeprefix("ari://").rstrip("/")
+        ari_text = f"//{ns}/IDENT/{ident_stmt.arg}"
+    ari = ari_dec.decode(ari_text)
+    if not (isinstance(ari, ReferenceARI) and ari.ident.type_id == StructType.IDENT):
+        raise ValueError(f"base reference {stmt.arg!r} must be an IDENT object")
+    return ari
+
+
 class TypingDecoder:
     """Decoder for just semantic typing structures."""
 
@@ -189,17 +216,30 @@ class TypingDecoder:
         (AMM_MOD, "int-labels"),
         (AMM_MOD, "cddl"),
         (AMM_MOD, "base"),
+        "base",
     )
 
     def __init__(self, ari_dec: AriTextDecoder):
         self._type_handlers = {
             (AMM_MOD, "type"): self._handle_type,
+            # native YANG type, alongside amm:type
+            "type": self._handle_native_type,
             (AMM_MOD, "ulist"): self._handle_ulist,
             (AMM_MOD, "dlist"): self._handle_dlist,
             (AMM_MOD, "umap"): self._handle_umap,
             (AMM_MOD, "tblt"): self._handle_tblt,
             (AMM_MOD, "union"): self._handle_union,
             (AMM_MOD, "seq"): self._handle_seq,
+        }
+        self._refine_handlers = {
+            "units": self._refine_units,
+            "length": self._refine_length,
+            "pattern": self._refine_pattern,
+            "range": self._refine_range,
+            (AMM_MOD, "int-labels"): self._refine_int_labels,
+            (AMM_MOD, "cddl"): self._refine_cddl,
+            (AMM_MOD, "base"): self._refine_amm_base,
+            "base": self._refine_native_base,
         }
         self._ari_dec = ari_dec
 
@@ -241,39 +281,95 @@ class TypingDecoder:
             raise ValueError(f"Type reference must be either ARITYPE or LITERAL, got: {stmt.arg}")
         typeobj.type_ari = ari
 
-        # keep constraints in the same order as refinement statements
-        refinements = list(filter(None, [stmt.search_one(kywd) for kywd in self._TYPE_REFINE_KWDS]))
-        for rfn in refinements:
-            if rfn.keyword == "units":
-                typeobj.units = rfn.arg.strip()
-            elif rfn.keyword == "length":
-                ranges = range_from_text(rfn.arg)
-                typeobj.constraints.append(StringLength(ranges=ranges))
-            elif rfn.keyword == "pattern":
-                typeobj.constraints.append(TextPattern(pattern=rfn.arg))
-            elif rfn.keyword == "range":
-                ranges = range_from_text(rfn.arg)
-                typeobj.constraints.append(NumericRange(ranges=ranges))
-            elif rfn.keyword == (AMM_MOD, "int-labels"):
-                enum_stmts = rfn.search("enum")
-                bit_stmts = rfn.search("bit")
-                if enum_stmts and bit_stmts:
-                    raise RuntimeError("Cannot specify both enum and bit values")
-                if enum_stmts:
-                    labels = {int(stmt.search_one("value").arg): stmt.arg for stmt in enum_stmts}
-                    typeobj.constraints.append(IntegerEnums(values=labels))
-                if bit_stmts:
-                    labels = {int(stmt.search_one("position").arg): stmt.arg for stmt in bit_stmts}
-                    mask = sum((1 << pos) for pos in labels.keys())
-                    typeobj.constraints.append(IntegerBits(labels, mask))
-            elif rfn.keyword == (AMM_MOD, "cddl"):
-                typeobj.constraints.append(CborCddl(text=rfn.arg))
-            elif rfn.keyword == (AMM_MOD, "base"):
-                text = rfn.arg
-                ari = self._get_ari(text)
-                typeobj.constraints.append(IdentRefBase(base_text=text, base_ari=ari))
+        self._apply_refinements(typeobj, stmt)
 
         return typeobj
+
+    def _handle_native_type(self, stmt: pyang.statements.Statement) -> SemType:
+        """Decode a native YANG type statement as a semantic type.
+
+        The type statement's argument names a YANG named type,
+        which pyang resolves to a typedef statement
+        (stmt.i_typedef).  The typedef is mapped to an ARI:
+        named types from ietf-amm map to ARITYPE values
+        (e.g. /ARITYPE/ident), and named types from any other
+        module map to a TYPEDEF object in that module (e.g.
+        ./TYPEDEF/my-type or //example/mod/TYPEDEF/my-type).
+        """
+        if stmt.arg == "union":
+            members = [t for t in stmt.substmts if t.keyword == "type"]
+            if not members:
+                raise RuntimeError("native type union has no members")
+            return TypeUnion(types=tuple(self._handle_native_type(t) for t in members))
+
+        tdef = getattr(stmt, "i_typedef", None)
+        if tdef is None:
+            raise RuntimeError(f"native type reference {stmt.arg!r} does not resolve to a named type")
+
+        if tdef.i_module.arg == AMM_MOD:
+            # ietf-amm named types map to ARITYPE values
+            text = f"/ARITYPE/{tdef.arg}"
+        elif tdef.i_module.arg == stmt.i_module.arg:
+            # local TYPEDEF object
+            text = f"./TYPEDEF/{tdef.arg}"
+        else:
+            # cross-module TYPEDEF object
+            ns = tdef.i_module.search_one("namespace").arg
+            ns = ns.removeprefix("ari://").rstrip("/")
+            text = f"//{ns}/TYPEDEF/{tdef.arg}"
+
+        typeobj = TypeUse()
+        typeobj.type_text = text
+        typeobj.type_ari = self._get_ari(text)
+
+        self._apply_refinements(typeobj, stmt)
+
+        return typeobj
+
+    def _apply_refinements(self, typeobj: TypeUse, stmt: pyang.statements.Statement):
+        # apply refinements in a fixed order
+        for kywd in self._TYPE_REFINE_KWDS:
+            rfn = stmt.search_one(kywd)
+            if rfn is None:
+                continue
+            self._refine_handlers[kywd](typeobj, rfn)
+
+    def _refine_units(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
+        typeobj.units = rfn.arg.strip()
+
+    def _refine_length(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
+        typeobj.constraints.append(StringLength(ranges=range_from_text(rfn.arg)))
+
+    def _refine_pattern(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
+        typeobj.constraints.append(TextPattern(pattern=rfn.arg))
+
+    def _refine_range(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
+        typeobj.constraints.append(NumericRange(ranges=range_from_text(rfn.arg)))
+
+    def _refine_int_labels(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
+        enum_stmts = rfn.search("enum")
+        bit_stmts = rfn.search("bit")
+        if enum_stmts and bit_stmts:
+            raise RuntimeError("Cannot specify both enum and bit values")
+        if enum_stmts:
+            labels = {int(sub.search_one("value").arg): sub.arg for sub in enum_stmts}
+            typeobj.constraints.append(IntegerEnums(values=labels))
+        if bit_stmts:
+            labels = {int(sub.search_one("position").arg): sub.arg for sub in bit_stmts}
+            mask = sum((1 << pos) for pos in labels.keys())
+            typeobj.constraints.append(IntegerBits(labels, mask))
+
+    def _refine_cddl(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
+        typeobj.constraints.append(CborCddl(text=rfn.arg))
+
+    def _refine_amm_base(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
+        ari = self._get_ari(rfn.arg)
+        typeobj.constraints.append(IdentRefBase(base_text=rfn.arg, base_ari=ari))
+
+    def _refine_native_base(self, typeobj: TypeUse, rfn: pyang.statements.Statement):
+        # native 'base' refinement: a reference to a native identity
+        ari = _native_base_ari(self._ari_dec, rfn)
+        typeobj.constraints.append(IdentRefBase(base_text=rfn.arg, base_ari=ari))
 
     def _handle_ulist(self, stmt: pyang.statements.Statement) -> SemType:
         typeobj = UniformList(base=self.decode(stmt))
@@ -474,7 +570,10 @@ class Decoder:
 
         if issubclass(cls, ParamMixin):
             orm_val = TypeNameList()
-            for param_stmt in stmt.search((AMM_MOD, "parameter"), children=stmt.i_children):
+            # native identity statements have no i_children;
+            # use their direct substatements
+            children = getattr(stmt, "i_children", None) or stmt.substmts
+            for param_stmt in stmt.search((AMM_MOD, "parameter"), children=children):
                 try:
                     item = TypeNameItem(
                         name=param_stmt.arg,
@@ -515,6 +614,15 @@ class Decoder:
                     raise ValueError("Ident base must be another Ident")
                 base.base_ari = ari
 
+                obj.bases.append(base)
+
+            for base_stmt in stmt.search("base"):
+                # native 'base': a native identity reference resolved by pyang
+                base = IdentBase()
+                base.base_text = base_stmt.arg
+                ari = _native_base_ari(self._ari_dec, base_stmt)
+                ari.visit(self._check_ari)
+                base.base_ari = ari
                 obj.bases.append(base)
 
         elif issubclass(cls, (Const, Var)):
@@ -648,8 +756,26 @@ class Decoder:
         """Extract a section from the file"""
         sec_kywd = KEYWORDS[orm_cls]
 
+        if orm_cls is Typedef:
+            # TYPEDEF objects are amm:typedef statements, plus native
+            # typedefs carrying an AMM code point.  Native typedefs inside
+            # ietf-amm are ietf-amm's built-in named types, not TYPEDEF
+            # objects.
+            yang_stmts = module.search(sec_kywd)
+            if module.arg != AMM_MOD:
+                yang_stmts += [
+                    stmt for stmt in module.search("typedef") if stmt.search_one((AMM_MOD, "enum")) is not None
+                ]
+        elif orm_cls is Ident:
+            # IDENT objects are amm:ident statements, plus native
+            # identities carrying an AMM code point.
+            yang_stmts = module.search(sec_kywd)
+            yang_stmts += [stmt for stmt in module.search("identity") if stmt.search_one((AMM_MOD, "enum")) is not None]
+        else:
+            yang_stmts = module.search(sec_kywd)
+
         enum = 0
-        for yang_stmt in module.search(sec_kywd):
+        for yang_stmt in yang_stmts:
             try:
                 obj = self.from_stmt(orm_cls, yang_stmt)
             except Exception as err:

@@ -83,7 +83,9 @@ class DbRepository(Repository):
         elif isinstance(handle[1], str):
             with open(handle[1], "r") as infile:
                 file_text = infile.read()
-            return (handle, "yang", file_text)
+            # pyang's Position.ref must be a string, so pass the
+            # file path, not the handle tuple
+            return (handle[1], "yang", file_text)
 
 
 class AdmSet:
